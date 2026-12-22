@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Diskop Wiki
+    url: https://github.com/scorpionlegend/diskop/wiki
+    about: Architecture, format notes, dependency policy, testing strategy, and roadmap.
+  - name: Security policy
+    url: https://github.com/scorpionlegend/diskop/security/policy
+    about: Report vulnerabilities privately - do not open a public issue.

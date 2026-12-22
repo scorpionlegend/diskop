@@ -1,0 +1,18 @@
+# Build artifacts
+/target/
+
+# Cargo lockfile (library crate)
+Cargo.lock
+
+# Backup files
+**/*.rs.bk
+*.pdb
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local test fixtures (large or license-restricted images)
+/testdata/local/

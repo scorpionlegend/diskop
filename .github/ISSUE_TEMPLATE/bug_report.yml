@@ -1,0 +1,69 @@
+name: Bug report
+description: Report a crash, wrong result, hang, or other defect.
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Do not attach proprietary or copyrighted disk
+        images. A minimal synthetic reproducer is best.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the defect, including any panic or error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Steps, a code snippet, or a minimal fixture that reproduces the issue.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Diskop version or commit
+      placeholder: "0.1.0 or git SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: rust-version
+    attributes:
+      label: Rust version
+      placeholder: "output of rustc --version"
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output or backtrace
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues first.
+          required: true
+        - label: I can provide a minimal reproducer or precise steps.
+          required: true

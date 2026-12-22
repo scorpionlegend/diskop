@@ -1,0 +1,57 @@
+name: Feature request
+description: Propose a format, API, or capability.
+title: "[feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [Roadmap](https://github.com/scorpionlegend/diskop/wiki/Roadmap)
+        and [Supported Formats](https://github.com/scorpionlegend/diskop/wiki/Supported-Formats)
+        before proposing a feature.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what is missing or painful today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, format support, or behavior you would like.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Format support
+        - Public API
+        - Performance / memory
+        - Documentation
+        - Tooling / CI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other crates, tools, or designs you considered.
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Format specifications, sample images (license-compatible), or related projects.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and the roadmap.
+          required: true
+        - label: This is within Diskop's scope (image-level, not OS customization or UI).
+          required: true
