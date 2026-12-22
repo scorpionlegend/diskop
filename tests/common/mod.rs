@@ -1,0 +1,210 @@
+//! Shared synthetic fixture builders for integration tests.
+//!
+//! These helpers assemble minimal, purpose-specific images. They are not
+//! format implementations: a fixture containing the WIM magic is not a valid
+//! WIM. See `testdata/README.md` for the fixture policy.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A growable byte buffer used to assemble synthetic images.
+#[derive(Debug, Clone, Default)]
+pub struct Fixture {
+    bytes: Vec<u8>,
+}
+
+impl Fixture {
+    /// Creates an empty fixture.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a zero-filled fixture of `len` bytes.
+    #[must_use]
+    pub fn zeroed(len: usize) -> Self {
+        Self {
+            bytes: vec![0; len],
+        }
+    }
+
+    /// Returns the current length in bytes.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` if the fixture has no bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Writes `data` at `offset`, zero-extending the fixture if needed.
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> &mut Self {
+        let end = offset
+            .checked_add(data.len())
+            .expect("fixture offset overflow");
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        self.bytes[offset..end].copy_from_slice(data);
+        self
+    }
+
+    /// Writes a single byte.
+    pub fn write_u8(&mut self, offset: usize, value: u8) -> &mut Self {
+        self.write(offset, &[value])
+    }
+
+    /// Writes a little-endian `u16`.
+    pub fn write_u16_le(&mut self, offset: usize, value: u16) -> &mut Self {
+        self.write(offset, &value.to_le_bytes())
+    }
+
+    /// Writes a big-endian `u16`.
+    pub fn write_u16_be(&mut self, offset: usize, value: u16) -> &mut Self {
+        self.write(offset, &value.to_be_bytes())
+    }
+
+    /// Writes a little-endian `u32`.
+    pub fn write_u32_le(&mut self, offset: usize, value: u32) -> &mut Self {
+        self.write(offset, &value.to_le_bytes())
+    }
+
+    /// Writes a big-endian `u32`.
+    pub fn write_u32_be(&mut self, offset: usize, value: u32) -> &mut Self {
+        self.write(offset, &value.to_be_bytes())
+    }
+
+    /// Writes a little-endian `u64`.
+    pub fn write_u64_le(&mut self, offset: usize, value: u64) -> &mut Self {
+        self.write(offset, &value.to_le_bytes())
+    }
+
+    /// Writes a big-endian `u64`.
+    pub fn write_u64_be(&mut self, offset: usize, value: u64) -> &mut Self {
+        self.write(offset, &value.to_be_bytes())
+    }
+
+    /// Ensures the fixture is at least `len` bytes, zero-filling the tail.
+    pub fn pad_to(&mut self, len: usize) -> &mut Self {
+        if self.bytes.len() < len {
+            self.bytes.resize(len, 0);
+        }
+        self
+    }
+
+    /// Returns the assembled bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consumes the fixture and returns the assembled bytes.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Builds a fixture containing the WIM detection magic. Not a valid WIM.
+#[must_use]
+pub fn wim_signature() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.write(0, b"MSWIM\0\0\0");
+    fixture
+}
+
+/// Builds a fixture containing the VHDX detection magic. Not a valid VHDX.
+#[must_use]
+pub fn vhdx_signature() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.write(0, b"vhdxfile");
+    fixture
+}
+
+/// Builds a fixture containing the QCOW2 detection magic. Not a valid QCOW2.
+#[must_use]
+pub fn qcow2_signature() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.write(0, b"QFI\xfb");
+    fixture
+}
+
+/// Builds a zero-filled image of `len` bytes with a VHD footer cookie.
+///
+/// The cookie starts 512 bytes before the end. Not a valid VHD.
+#[must_use]
+pub fn vhd_footer_signature(len: usize) -> Fixture {
+    let len = len.max(512);
+    let mut fixture = Fixture::zeroed(len);
+    fixture.write(len - 512, b"conectix");
+    fixture
+}
+
+/// Builds a fixture containing the ISO 9660 primary volume descriptor magic.
+///
+/// Not a valid ISO image.
+#[must_use]
+pub fn iso9660_signature() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.write(0x8001, b"CD001");
+    fixture
+}
+
+/// Builds a fixture containing a UDF NSR descriptor in `slot`.
+///
+/// Slot 0 starts at byte 32768 and each slot is 2048 bytes. Not a valid UDF
+/// image.
+#[must_use]
+pub fn udf_signature(slot: u64) -> Fixture {
+    let offset = 0x8000 + slot * 2048 + 1;
+    let offset = usize::try_from(offset).expect("UDF slot offset fits in usize");
+    let mut fixture = Fixture::new();
+    fixture.write(offset, b"NSR02");
+    fixture
+}
+
+/// Builds a fixture with both ISO 9660 and UDF detection magics.
+///
+/// Not a valid hybrid image.
+#[must_use]
+pub fn hybrid_iso_udf_signature() -> Fixture {
+    let mut fixture = iso9660_signature();
+    fixture.write(0x8801, b"NSR03");
+    fixture
+}
+
+/// A uniquely named temporary file removed on drop.
+#[derive(Debug)]
+pub struct TempImage {
+    path: PathBuf,
+}
+
+impl TempImage {
+    /// Writes `contents` to a new temporary file.
+    #[must_use]
+    pub fn new(contents: &[u8]) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("diskop-fixture-{}-{id}.img", std::process::id()));
+        std::fs::write(&path, contents).expect("write temporary fixture");
+        Self { path }
+    }
+
+    /// Returns the path of the temporary file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
