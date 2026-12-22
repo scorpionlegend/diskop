@@ -10,8 +10,8 @@
 //!
 //! ## Status
 //!
-//! Diskop is in early development. The API is not stable and no image formats
-//! are implemented yet.
+//! Diskop is in early development. The API is not stable. The RAW/IMG
+//! container is implemented; other formats are planned.
 //!
 //! ## Safety
 //!

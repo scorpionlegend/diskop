@@ -15,15 +15,15 @@ interface.
 
 ## Status
 
-**Early development.** The project structure, documentation, and roadmap are
-established. No image formats are implemented yet; development proceeds in
-phases described in the [roadmap](https://github.com/scorpionlegend/diskop/wiki/Roadmap).
+**Early development.** The project foundation and the RAW/IMG container are
+implemented. Other formats are developed in phases described in the
+[roadmap](https://github.com/scorpionlegend/diskop/wiki/Roadmap).
 
 ## Planned format support
 
 | Format | Kind | Status |
 | --- | --- | --- |
-| RAW / IMG | Unstructured image | Planned |
+| RAW / IMG | Unstructured image | Implemented |
 | VHD | Virtual disk | Planned |
 | VHDX | Virtual disk | Planned |
 | QCOW2 | Virtual disk | Planned |
