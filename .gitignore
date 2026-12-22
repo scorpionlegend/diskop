@@ -4,6 +4,9 @@
 # Cargo lockfile (library crate)
 Cargo.lock
 
+# The fuzz harness is a separate tooling project and pins its dependencies.
+!fuzz/Cargo.lock
+
 # Backup files
 **/*.rs.bk
 *.pdb

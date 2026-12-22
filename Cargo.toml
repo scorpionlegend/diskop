@@ -10,6 +10,7 @@ repository = "https://github.com/scorpionlegend/diskop"
 documentation = "https://docs.rs/diskop"
 keywords = ["disk-image", "iso9660", "udf", "wim", "vhdx"]
 categories = ["filesystem", "parser-implementations"]
+exclude = ["/fuzz"]
 
 [dependencies]
 
