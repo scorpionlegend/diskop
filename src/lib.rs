@@ -28,3 +28,5 @@ pub mod io;
 pub mod limits;
 pub mod partition;
 pub mod volume;
+
+pub use error::{Error, Result};
