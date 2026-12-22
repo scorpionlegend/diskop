@@ -17,6 +17,7 @@ use std::io;
 use std::path::Path;
 
 use super::ReadAt;
+use super::read_at::check_range;
 
 /// A read-only, file-backed [`ReadAt`] source.
 ///
@@ -81,18 +82,7 @@ impl ReadAt for FileSource {
         if buf.is_empty() {
             return Ok(0);
         }
-        let buf_len = u64::try_from(buf.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "buffer length does not fit in u64",
-            )
-        })?;
-        if offset.checked_add(buf_len).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "offset plus buffer length overflows u64",
-            ));
-        }
+        check_range(offset, buf.len())?;
         positional_read(&self.file, offset, buf)
     }
 }

@@ -183,6 +183,22 @@ pub trait ReadAt: Send + Sync {
     }
 }
 
+/// Validates that `offset` plus `len` bytes is representable as a `u64`.
+pub(crate) fn check_range(offset: u64, len: usize) -> io::Result<()> {
+    let len = u64::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "buffer length does not fit in u64",
+        )
+    })?;
+    offset.checked_add(len).map(|_| ()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "offset plus buffer length overflows u64",
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
