@@ -11,8 +11,10 @@
 //!   (implemented where the platform provides positional I/O);
 //! - `memory`: memory-backed sources for tests and small metadata
 //!   (implemented);
-//! - `adapters`: sub-range, buffered, and limited views (planned).
+//! - `adapters`: sub-range, buffered, and limited views (implemented:
+//!   [`SubRange`]; buffered views planned).
 
+pub mod adapters;
 pub mod read_at;
 
 #[cfg(any(unix, windows))]
@@ -20,6 +22,7 @@ pub mod file;
 
 pub mod memory;
 
+pub use adapters::SubRange;
 pub use read_at::ReadAt;
 
 #[cfg(any(unix, windows))]
