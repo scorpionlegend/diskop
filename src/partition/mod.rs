@@ -1,9 +1,9 @@
 //! Partition-table parsing.
 //!
 //! The shared model ([`Partition`], [`PartitionScheme`], [`PartitionType`],
-//! and [`Guid`]) lives here. The MBR primary-entry parser lives in [`mbr`] and
-//! the extended-partition chain parser in [`ebr`]; GPT parsing is added in
-//! Phase 2.
+//! and [`Guid`]) lives here. The MBR primary-entry parser lives in [`mbr`],
+//! the extended-partition chain parser in [`ebr`], and the GPT header parser
+//! in [`gpt`].
 //!
 //! Parsers operate on a byte source and return the shared model; malformed
 //! tables produce errors rather than panics.
@@ -12,8 +12,10 @@ use std::fmt;
 use std::ops::Range;
 
 pub mod ebr;
+pub mod gpt;
 pub mod mbr;
 
+pub use gpt::GptHeader;
 pub use mbr::Mbr;
 
 /// The partitioning scheme a partition came from.
