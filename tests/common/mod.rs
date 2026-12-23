@@ -97,6 +97,23 @@ impl Fixture {
         self
     }
 
+    /// Creates a deterministic pseudo-random fixture.
+    ///
+    /// The sequence is generated with xorshift64 and is not suitable for
+    /// cryptographic use.
+    #[must_use]
+    pub fn pseudo_random(len: usize, seed: u64) -> Self {
+        let mut state = seed.max(1);
+        let mut bytes = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.push(state.to_le_bytes()[0]);
+        }
+        Self { bytes }
+    }
+
     /// Returns the assembled bytes.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
