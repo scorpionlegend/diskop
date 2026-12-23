@@ -10,25 +10,109 @@
 //! fields are authoritative.
 //!
 //! A type code of `0xEE` marks a protective MBR, which is how GPT disks keep
-//! legacy tools from treating the GPT data as free space.
+//! legacy tools from treating the GPT data as free space. Extended partition
+//! type codes point at an EBR chain parsed by [`super::ebr`].
 
 use crate::error::{Error, Result};
 use crate::io::ReadAt;
 
 use super::{Partition, PartitionScheme, PartitionType};
 
-const MBR_SECTOR_SIZE: usize = 512;
-const ENTRY_TABLE_OFFSET: usize = 446;
-const ENTRY_SIZE: usize = 16;
-const ENTRY_COUNT: usize = 4;
+pub(super) const MBR_SECTOR_SIZE: usize = 512;
+pub(super) const ENTRY_TABLE_OFFSET: usize = 446;
+pub(super) const ENTRY_SIZE: usize = 16;
+pub(super) const ENTRY_COUNT: usize = 4;
+pub(super) const PROTECTIVE_TYPE: u8 = 0xEE;
+
 const BOOT_SIGNATURE_OFFSET: usize = 510;
 const BOOT_SIGNATURE: [u8; 2] = [0x55, 0xAA];
-const PROTECTIVE_TYPE: u8 = 0xEE;
+
+/// Returns `true` for MBR type codes that denote an extended partition.
+pub(super) const fn is_extended_type(type_code: u8) -> bool {
+    matches!(type_code, 0x05 | 0x0F | 0x85)
+}
+
+/// One raw 16-byte MBR/EBR partition entry.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RawEntry {
+    pub status: u8,
+    pub type_code: u8,
+    pub start_lba: u32,
+    pub sector_count: u32,
+}
+
+impl RawEntry {
+    /// Reads entry `slot` (0-3) from a 512-byte sector.
+    pub(super) fn read(sector: &[u8; MBR_SECTOR_SIZE], slot: usize) -> Self {
+        let offset = ENTRY_TABLE_OFFSET + slot * ENTRY_SIZE;
+        let entry = &sector[offset..offset + ENTRY_SIZE];
+        Self {
+            status: entry[0],
+            type_code: entry[4],
+            start_lba: u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
+            sector_count: u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]),
+        }
+    }
+
+    /// Converts the entry to the shared model. `start_lba` stays as recorded.
+    pub(super) fn into_partition(self, index: u32) -> Partition {
+        Partition {
+            scheme: PartitionScheme::Mbr,
+            index,
+            start_lba: u64::from(self.start_lba),
+            sector_count: u64::from(self.sector_count),
+            type_id: PartitionType::Mbr(self.type_code),
+            name: None,
+            attributes: 0,
+            flags: self.status,
+        }
+    }
+}
+
+/// Reads one 512-byte MBR/EBR sector at `offset`.
+pub(super) fn read_sector<S: ReadAt + ?Sized>(
+    source: &S,
+    offset: u64,
+    context: &'static str,
+) -> Result<[u8; MBR_SECTOR_SIZE]> {
+    let mut sector = [0_u8; MBR_SECTOR_SIZE];
+    match source.read_exact_at(offset, &mut sector) {
+        Ok(()) => Ok(sector),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(Error::malformed_at(
+                context,
+                offset,
+                "image is shorter than one 512-byte MBR sector",
+            ))
+        }
+        Err(error) => Err(Error::io_at(context, offset, error)),
+    }
+}
+
+/// Validates the `0x55AA` boot signature, reporting the absolute offset.
+pub(super) fn check_boot_signature(
+    sector: &[u8; MBR_SECTOR_SIZE],
+    base_offset: u64,
+    context: &'static str,
+) -> Result<()> {
+    let signature = [
+        sector[BOOT_SIGNATURE_OFFSET],
+        sector[BOOT_SIGNATURE_OFFSET + 1],
+    ];
+    if signature == BOOT_SIGNATURE {
+        return Ok(());
+    }
+    Err(Error::malformed_at(
+        context,
+        base_offset.saturating_add(BOOT_SIGNATURE_OFFSET as u64),
+        "missing 0x55AA boot signature",
+    ))
+}
 
 /// A parsed Master Boot Record.
 ///
 /// Only primary entries are represented; the extended-partition EBR chain is
-/// parsed separately.
+/// parsed separately by [`super::ebr::parse_chain`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mbr {
     partitions: Vec<Partition>,
@@ -48,54 +132,18 @@ impl Mbr {
     /// bytes or the boot signature is missing, and an I/O error if the source
     /// fails.
     pub fn parse<S: ReadAt + ?Sized>(source: &S) -> Result<Self> {
-        let mut sector = [0_u8; MBR_SECTOR_SIZE];
-        match source.read_exact_at(0, &mut sector) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(Error::malformed(
-                    "parsing MBR",
-                    "image is shorter than one 512-byte MBR sector",
-                ));
-            }
-            Err(error) => return Err(Error::io_at("reading MBR", 0, error)),
-        }
-
-        let signature = [
-            sector[BOOT_SIGNATURE_OFFSET],
-            sector[BOOT_SIGNATURE_OFFSET + 1],
-        ];
-        if signature != BOOT_SIGNATURE {
-            return Err(Error::malformed_at(
-                "parsing MBR",
-                u64::try_from(BOOT_SIGNATURE_OFFSET).unwrap_or(u64::MAX),
-                "missing 0x55AA boot signature",
-            ));
-        }
+        let sector = read_sector(source, 0, "parsing MBR")?;
+        check_boot_signature(&sector, 0, "parsing MBR")?;
 
         let mut partitions = Vec::with_capacity(ENTRY_COUNT);
         for slot in 0..ENTRY_COUNT {
-            let offset = ENTRY_TABLE_OFFSET + slot * ENTRY_SIZE;
-            let entry = &sector[offset..offset + ENTRY_SIZE];
-            let type_code = entry[4];
-            if type_code == 0 {
+            let entry = RawEntry::read(&sector, slot);
+            if entry.type_code == 0 {
                 continue;
             }
-
-            let start_lba = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
-            let sector_count = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
             let index = u32::try_from(slot + 1)
                 .map_err(|_| Error::invalid_argument("MBR entry index does not fit in u32"))?;
-
-            partitions.push(Partition {
-                scheme: PartitionScheme::Mbr,
-                index,
-                start_lba: u64::from(start_lba),
-                sector_count: u64::from(sector_count),
-                type_id: PartitionType::Mbr(type_code),
-                name: None,
-                attributes: 0,
-                flags: entry[0],
-            });
+            partitions.push(entry.into_partition(index));
         }
 
         Ok(Self { partitions })
