@@ -225,6 +225,7 @@ mod tests {
             sector_count: count,
             type_id: PartitionType::Mbr(0x0F),
             name: None,
+            unique_id: None,
             attributes: 0,
             flags: 0,
         }

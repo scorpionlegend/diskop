@@ -64,6 +64,11 @@ pub struct Partition {
     pub type_id: PartitionType,
     /// Partition name when the scheme stores one (GPT); `None` otherwise.
     pub name: Option<String>,
+    /// Scheme-specific unique identifier.
+    ///
+    /// GPT stores the unique partition GUID here. MBR entries have no
+    /// equivalent and use `None`.
+    pub unique_id: Option<Guid>,
     /// Raw scheme-specific attribute bits.
     ///
     /// GPT stores its 64-bit attribute field here. MBR entries have no
@@ -177,6 +182,7 @@ mod tests {
             sector_count: 4096,
             type_id: PartitionType::Mbr(0xEF),
             name: None,
+            unique_id: None,
             attributes: 0,
             flags: 0x80,
         }
@@ -239,6 +245,7 @@ mod tests {
             sector_count: 2048,
             type_id: PartitionType::Gpt(Guid::from_bytes([0xAB; 16])),
             name: Some("EFI System".to_owned()),
+            unique_id: Some(Guid::from_bytes([0xCD; 16])),
             attributes: 1 << 60,
             flags: 0,
         };

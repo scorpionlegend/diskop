@@ -63,6 +63,7 @@ impl RawEntry {
             sector_count: u64::from(self.sector_count),
             type_id: PartitionType::Mbr(self.type_code),
             name: None,
+            unique_id: None,
             attributes: 0,
             flags: self.status,
         }
