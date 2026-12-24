@@ -111,34 +111,8 @@ impl GptHeader {
         device: &D,
         limits: &Limits,
     ) -> Result<Vec<Partition>> {
-        let entry_count = u64::from(self.entry_count);
-        let entry_size = u64::from(self.entry_size);
-
-        if entry_size > limits.max_allocation_bytes {
-            return Err(Error::limit_exceeded(
-                "max_allocation_bytes",
-                entry_size,
-                limits.max_allocation_bytes,
-            ));
-        }
-        if entry_count > limits.max_partition_entries {
-            return Err(Error::limit_exceeded(
-                "max_partition_entries",
-                entry_count,
-                limits.max_partition_entries,
-            ));
-        }
-        let entry_array_bytes = entry_count.checked_mul(entry_size).ok_or_else(|| {
-            Error::malformed("parsing GPT entries", "GPT entry array size overflows u64")
-        })?;
-        if entry_array_bytes > limits.max_metadata_bytes {
-            return Err(Error::limit_exceeded(
-                "max_metadata_bytes",
-                entry_array_bytes,
-                limits.max_metadata_bytes,
-            ));
-        }
-        if entry_count == 0 {
+        validate_entry_array_geometry(self, limits)?;
+        if self.entry_count == 0 {
             return Ok(Vec::new());
         }
 
@@ -149,52 +123,17 @@ impl GptHeader {
                 limits.max_allocation_bytes,
             )
         })?;
-        let block_size = device.block_size();
-        if block_size == 0 {
-            return Err(Error::invalid_argument("block size must be non-zero"));
-        }
-        if self.entry_array_lba >= device.block_count() {
-            return Err(Error::malformed_at(
-                "parsing GPT entries",
-                self.entry_array_lba.saturating_mul(u64::from(block_size)),
-                "GPT entry array LBA is outside the device",
-            ));
-        }
-        let base = self
-            .entry_array_lba
-            .checked_mul(u64::from(block_size))
+        let block_size = require_block_size(device)?;
+        let base = entry_array_base(self, device, block_size)?;
+        let entry_array_bytes = u64::from(self.entry_count)
+            .checked_mul(u64::from(self.entry_size))
             .ok_or_else(|| {
-                Error::malformed(
-                    "parsing GPT entries",
-                    "GPT entry array offset overflows u64",
-                )
+                Error::malformed("parsing GPT entries", "GPT entry array size overflows u64")
             })?;
+        let array = read_entry_array(device, base, entry_array_bytes, limits)?;
 
-        let mut buffer = vec![0_u8; entry_size];
-        let mut partitions = Vec::new();
-        for entry_index in 0..self.entry_count {
-            let offset = u64::from(entry_index)
-                .checked_mul(u64::from(self.entry_size))
-                .and_then(|delta| base.checked_add(delta))
-                .ok_or_else(|| {
-                    Error::malformed("parsing GPT entries", "GPT entry offset overflows u64")
-                })?;
-            match device.read_exact_at(offset, &mut buffer) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(Error::malformed_at(
-                        "parsing GPT entries",
-                        offset,
-                        "GPT entry is truncated",
-                    ));
-                }
-                Err(error) => return Err(Error::io_at("reading GPT entry", offset, error)),
-            }
-            if let Some(partition) = parse_entry(entry_index, &buffer, offset)? {
-                partitions.push(partition);
-            }
-        }
-        Ok(partitions)
+        validate_entry_array_crc(self, base, &array)?;
+        parse_entry_array(self, &array, base, entry_size)
     }
 
     fn from_bytes(bytes: &[u8; HEADER_LEN]) -> Self {
@@ -289,6 +228,36 @@ fn read_header<D: BlockDevice + ?Sized>(
         ));
     }
 
+    let header_size_usize = usize::try_from(header_size).map_err(|_| {
+        Error::malformed_at(
+            "parsing GPT header",
+            offset,
+            "GPT header size does not fit in usize",
+        )
+    })?;
+    let mut header_for_crc = vec![0_u8; header_size_usize];
+    match device.read_exact_at(offset, &mut header_for_crc) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::malformed_at(
+                "parsing GPT header",
+                offset,
+                "GPT header is truncated",
+            ));
+        }
+        Err(error) => return Err(Error::io_at("reading GPT header", offset, error)),
+    }
+    let stored_header_crc = u32_at(&header_for_crc, OFFSET_HEADER_CRC32);
+    header_for_crc[OFFSET_HEADER_CRC32..OFFSET_HEADER_CRC32 + 4].fill(0);
+    let calculated_header_crc = crc32_ieee(&header_for_crc);
+    if calculated_header_crc != stored_header_crc {
+        return Err(Error::malformed_at(
+            "parsing GPT header",
+            offset.saturating_add(OFFSET_HEADER_CRC32 as u64),
+            "GPT header CRC32 mismatch",
+        ));
+    }
+
     Ok((bytes, offset))
 }
 
@@ -350,6 +319,156 @@ fn guid_at(bytes: &[u8], offset: usize) -> Guid {
     let mut raw = [0_u8; 16];
     raw.copy_from_slice(&bytes[offset..offset + 16]);
     Guid::from_efi_bytes(raw)
+}
+
+/// Calculates CRC32 using the GPT standard (IEEE 802.3) polynomial.
+///
+/// This is an internal Pure Rust implementation with no dependencies.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0_u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn validate_entry_array_geometry(header: &GptHeader, limits: &Limits) -> Result<()> {
+    let entry_size = u64::from(header.entry_size);
+    if entry_size > limits.max_allocation_bytes {
+        return Err(Error::limit_exceeded(
+            "max_allocation_bytes",
+            entry_size,
+            limits.max_allocation_bytes,
+        ));
+    }
+    let entry_count = u64::from(header.entry_count);
+    if entry_count > limits.max_partition_entries {
+        return Err(Error::limit_exceeded(
+            "max_partition_entries",
+            entry_count,
+            limits.max_partition_entries,
+        ));
+    }
+    let entry_array_bytes = entry_count.checked_mul(entry_size).ok_or_else(|| {
+        Error::malformed("parsing GPT entries", "GPT entry array size overflows u64")
+    })?;
+    if entry_array_bytes > limits.max_metadata_bytes {
+        return Err(Error::limit_exceeded(
+            "max_metadata_bytes",
+            entry_array_bytes,
+            limits.max_metadata_bytes,
+        ));
+    }
+    Ok(())
+}
+
+fn require_block_size<D: BlockDevice + ?Sized>(device: &D) -> Result<u32> {
+    let block_size = device.block_size();
+    if block_size == 0 {
+        return Err(Error::invalid_argument("block size must be non-zero"));
+    }
+    Ok(block_size)
+}
+
+fn entry_array_base<D: BlockDevice + ?Sized>(
+    header: &GptHeader,
+    device: &D,
+    block_size: u32,
+) -> Result<u64> {
+    if header.entry_array_lba >= device.block_count() {
+        return Err(Error::malformed_at(
+            "parsing GPT entries",
+            header.entry_array_lba.saturating_mul(u64::from(block_size)),
+            "GPT entry array LBA is outside the device",
+        ));
+    }
+    header
+        .entry_array_lba
+        .checked_mul(u64::from(block_size))
+        .ok_or_else(|| {
+            Error::malformed(
+                "parsing GPT entries",
+                "GPT entry array offset overflows u64",
+            )
+        })
+}
+
+fn read_entry_array<D: BlockDevice + ?Sized>(
+    device: &D,
+    base: u64,
+    bytes: u64,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let array_len = usize::try_from(bytes).map_err(|_| {
+        Error::limit_exceeded("max_metadata_bytes", bytes, limits.max_metadata_bytes)
+    })?;
+    let mut array = vec![0_u8; array_len];
+    match device.read_exact_at(base, &mut array) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::malformed_at(
+                "parsing GPT entries",
+                base,
+                "GPT entry array is truncated",
+            ));
+        }
+        Err(error) => return Err(Error::io_at("reading GPT entry array", base, error)),
+    }
+    Ok(array)
+}
+
+fn validate_entry_array_crc(header: &GptHeader, base: u64, array: &[u8]) -> Result<()> {
+    let calculated = crc32_ieee(array);
+    if calculated != header.entry_array_crc32 {
+        return Err(Error::malformed_at(
+            "parsing GPT entries",
+            base,
+            "GPT entry-array CRC32 mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_entry_array(
+    header: &GptHeader,
+    array: &[u8],
+    base: u64,
+    entry_size: usize,
+) -> Result<Vec<Partition>> {
+    let mut partitions = Vec::new();
+    for entry_index in 0..header.entry_count {
+        let delta = u64::from(entry_index)
+            .checked_mul(u64::from(header.entry_size))
+            .ok_or_else(|| {
+                Error::malformed("parsing GPT entries", "GPT entry offset overflows u64")
+            })?;
+        let array_offset = usize::try_from(delta).map_err(|_| {
+            Error::malformed(
+                "parsing GPT entries",
+                "GPT entry offset does not fit in usize",
+            )
+        })?;
+        let end = array_offset.checked_add(entry_size).ok_or_else(|| {
+            Error::malformed("parsing GPT entries", "GPT entry end overflows usize")
+        })?;
+        let entry = array.get(array_offset..end).ok_or_else(|| {
+            Error::malformed(
+                "parsing GPT entries",
+                "GPT entry is outside the entry array",
+            )
+        })?;
+        let offset = base.checked_add(delta).ok_or_else(|| {
+            Error::malformed("parsing GPT entries", "GPT entry offset overflows u64")
+        })?;
+        if let Some(partition) = parse_entry(entry_index, entry, offset)? {
+            partitions.push(partition);
+        }
+    }
+    Ok(partitions)
 }
 
 fn parse_entry(index: u32, entry: &[u8], offset: u64) -> Result<Option<Partition>> {
@@ -414,7 +533,7 @@ fn decode_name(bytes: &[u8]) -> Option<String> {
 mod tests {
     use std::io;
 
-    use super::GptHeader;
+    use super::{GptHeader, crc32_ieee};
     use crate::block::BlockDevice;
     use crate::containers::RawImage;
     use crate::error::Error;
@@ -438,7 +557,7 @@ mod tests {
         header[..8].copy_from_slice(b"EFI PART");
         write_u32(header, 8, 0x0001_0000);
         write_u32(header, 12, 92);
-        write_u32(header, 16, 0xDEAD_BEEF);
+        write_u32(header, 16, 0);
         write_u64(header, 24, lba);
         write_u64(header, 32, 3);
         write_u64(header, 40, 34);
@@ -447,7 +566,18 @@ mod tests {
         write_u64(header, 72, 2);
         write_u32(header, 80, 4);
         write_u32(header, 84, 128);
-        write_u32(header, 88, 0xCAFE_BABE);
+        write_u32(header, 88, 0);
+
+        let header_crc = crc32_ieee(header);
+        write_u32(header, 16, header_crc);
+
+        let entry_array = &mut data[2 * block_size..2 * block_size + 4 * 128];
+        let entry_array_crc = crc32_ieee(entry_array);
+        let header = &mut data[offset..offset + 92];
+        write_u32(header, 88, entry_array_crc);
+        write_u32(header, 16, 0);
+        let header_crc = crc32_ieee(header);
+        write_u32(header, 16, header_crc);
 
         data
     }
@@ -463,7 +593,7 @@ mod tests {
 
         assert_eq!(header.revision, 0x0001_0000);
         assert_eq!(header.header_size, 92);
-        assert_eq!(header.header_crc32, 0xDEAD_BEEF);
+        assert_ne!(header.header_crc32, 0);
         assert_eq!(header.current_lba, 1);
         assert_eq!(header.alternate_lba, 3);
         assert_eq!(header.first_usable_lba, 34);
@@ -472,7 +602,7 @@ mod tests {
         assert_eq!(header.entry_array_lba, 2);
         assert_eq!(header.entry_count, 4);
         assert_eq!(header.entry_size, 128);
-        assert_eq!(header.entry_array_crc32, 0xCAFE_BABE);
+        assert_ne!(header.entry_array_crc32, 0);
         assert_eq!(header.entry_array_bytes(), Some(512));
     }
 
@@ -486,14 +616,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_signature() {
+    fn rejects_header_crc_mismatch() {
         let mut data = header_device(1, 512);
-        data[512..520].copy_from_slice(b"NOT GPT!");
+        write_u32(&mut data[512..604], 16, 0xDEAD_BEEF);
 
         let device = RawImage::new(data);
         let error = GptHeader::parse(&device, 1, &Limits::default()).unwrap_err();
         match error {
-            Error::MalformedImage { offset, .. } => assert_eq!(offset, Some(512)),
+            Error::MalformedImage { offset, .. } => assert_eq!(offset, Some(528)),
             other => panic!("expected malformed image, got {other:?}"),
         }
     }
@@ -609,6 +739,27 @@ mod tests {
         bytes[offset..offset + 16].copy_from_slice(&guid.to_efi_bytes());
     }
 
+    fn recalculate_crcs(data: &mut [u8], block_size: usize) {
+        let header_offset = block_size;
+        let entry_array_offset = 2 * block_size;
+
+        let header = &mut data[header_offset..header_offset + 92];
+        let entry_count = u32::from_le_bytes([header[80], header[81], header[82], header[83]]);
+        let entry_size =
+            u32::from_le_bytes([header[84], header[85], header[86], header[87]]) as usize;
+        let entry_array_len = usize::try_from(entry_count)
+            .unwrap_or(0)
+            .saturating_mul(entry_size);
+        let entry_array = &mut data[entry_array_offset..entry_array_offset + entry_array_len];
+        let entry_array_crc = crc32_ieee(entry_array);
+
+        let header = &mut data[header_offset..header_offset + 92];
+        write_u32(header, 88, entry_array_crc);
+        write_u32(header, 16, 0);
+        let header_crc = crc32_ieee(header);
+        write_u32(header, 16, header_crc);
+    }
+
     fn write_entry(
         data: &mut [u8],
         offset: usize,
@@ -627,6 +778,8 @@ mod tests {
         for (index, unit) in name.encode_utf16().take(36).enumerate() {
             entry[56 + index * 2..58 + index * 2].copy_from_slice(&unit.to_le_bytes());
         }
+        let block_size = if offset >= 4096 { 4096 } else { 512 };
+        recalculate_crcs(data, block_size);
     }
 
     fn parse_entries(data: Vec<u8>) -> Vec<Partition> {
@@ -719,6 +872,7 @@ mod tests {
             "",
         );
         data[1024 + 56..1024 + 58].copy_from_slice(&0xD800_u16.to_le_bytes());
+        recalculate_crcs(&mut data, 512);
 
         let partitions = parse_entries(data);
         assert_eq!(partitions[0].name.as_deref(), Some("\u{FFFD}"));
@@ -746,9 +900,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_entry_array_crc_mismatch() {
+        let mut data = header_device(1, 512);
+        write_u32(&mut data[512..604], 88, 0xDEAD_BEEF);
+        write_u32(&mut data[512..604], 16, 0);
+        let header_crc = crc32_ieee(&data[512..604]);
+        write_u32(&mut data[512..604], 16, header_crc);
+
+        let device = RawImage::new(data);
+        let header = GptHeader::parse(&device, 1, &Limits::default()).unwrap();
+        let error = header
+            .parse_entries(&device, &Limits::default())
+            .unwrap_err();
+        match error {
+            Error::MalformedImage { offset, .. } => assert_eq!(offset, Some(1024)),
+            other => panic!("expected malformed image, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn rejects_entry_array_outside_device() {
         let mut data = header_device(1, 512);
         write_u64(&mut data[512..604], 72, 100);
+        write_u32(&mut data[512..604], 16, 0);
+        let header_crc = crc32_ieee(&data[512..604]);
+        write_u32(&mut data[512..604], 16, header_crc);
 
         let device = RawImage::new(data);
         let header = GptHeader::parse(&device, 1, &Limits::default()).unwrap();
@@ -762,6 +938,9 @@ mod tests {
     fn rejects_truncated_entry_array() {
         let mut data = header_device(1, 512);
         write_u32(&mut data[512..604], 80, 12);
+        write_u32(&mut data[512..604], 16, 0);
+        let header_crc = crc32_ieee(&data[512..604]);
+        write_u32(&mut data[512..604], 16, header_crc);
 
         let device = RawImage::new(data);
         let header = GptHeader::parse(&device, 1, &Limits::default()).unwrap();
