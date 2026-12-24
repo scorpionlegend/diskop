@@ -21,4 +21,4 @@ pub mod raw;
 pub mod vhd;
 
 pub use raw::RawImage;
-pub use vhd::{VhdFooter, VhdImage};
+pub use vhd::{DynamicVhdHeader, VhdFooter, VhdImage, VhdKind};
