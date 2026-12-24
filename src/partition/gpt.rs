@@ -69,7 +69,139 @@ pub struct GptHeader {
     pub entry_array_crc32: u32,
 }
 
+/// Status of one GPT header location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GptHeaderStatus {
+    /// A structurally valid header was recovered at this LBA.
+    Valid(GptHeader),
+    /// The header was damaged or could not be parsed.
+    Damaged(String),
+}
+
+/// Which header was chosen for recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GptHeaderSource {
+    /// The primary header at LBA 1.
+    Primary,
+    /// The backup header at the last device LBA.
+    Backup,
+}
+
+/// Consistency between the primary and backup GPT headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GptConsistency {
+    /// Both headers were valid and consistent.
+    Consistent,
+    /// Primary was damaged; the backup was used.
+    PrimaryDamaged,
+    /// Primary was used; the backup was damaged.
+    BackupDamaged,
+    /// Both headers were damaged.
+    BothDamaged,
+    /// Both headers were valid but disagreed on identity or layout fields.
+    Conflicting,
+}
+
+/// Result of recovering GPT headers from a disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GptRecovery {
+    /// The selected header.
+    pub header: GptHeader,
+    /// Which header supplied the selected result.
+    pub source: GptHeaderSource,
+    /// Overall primary/backup consistency.
+    pub consistency: GptConsistency,
+    /// Primary-header status at LBA 1.
+    pub primary: GptHeaderStatus,
+    /// Backup-header status at the last LBA.
+    pub backup: GptHeaderStatus,
+}
+
 impl GptHeader {
+    /// Recovers a GPT header using the primary and backup locations.
+    ///
+    /// The primary header is preferred. The backup header is used only when
+    /// the primary is unusable. Both headers are always inspected when
+    /// possible, and the result reports whether they were consistent or
+    /// conflicting.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MalformedImage` if neither header can be parsed, with both
+    /// reasons in the message. Returns `InvalidArgument` if the device has
+    /// fewer than two blocks or no block size.
+    pub fn recover<D: BlockDevice + ?Sized>(device: &D, limits: &Limits) -> Result<GptRecovery> {
+        let block_size = device.block_size();
+        if block_size == 0 {
+            return Err(Error::invalid_argument("block size must be non-zero"));
+        }
+        let last_lba = device.block_count().checked_sub(1).ok_or_else(|| {
+            Error::invalid_argument("GPT device must contain at least two blocks")
+        })?;
+        if last_lba < 1 {
+            return Err(Error::invalid_argument(
+                "GPT device must contain at least two blocks",
+            ));
+        }
+
+        let primary = match Self::parse(device, 1, limits) {
+            Ok(header) => GptHeaderStatus::Valid(header),
+            Err(error) => GptHeaderStatus::Damaged(error.to_string()),
+        };
+        let backup = match Self::parse(device, last_lba, limits) {
+            Ok(header) => GptHeaderStatus::Valid(header),
+            Err(error) => GptHeaderStatus::Damaged(error.to_string()),
+        };
+
+        match (&primary, &backup) {
+            (GptHeaderStatus::Valid(primary_header), GptHeaderStatus::Valid(backup_header)) => {
+                let consistent = headers_consistent(primary_header, backup_header, last_lba);
+                if consistent {
+                    Ok(GptRecovery {
+                        header: primary_header.clone(),
+                        source: GptHeaderSource::Primary,
+                        consistency: GptConsistency::Consistent,
+                        primary,
+                        backup,
+                    })
+                } else {
+                    Ok(GptRecovery {
+                        header: primary_header.clone(),
+                        source: GptHeaderSource::Primary,
+                        consistency: GptConsistency::Conflicting,
+                        primary,
+                        backup,
+                    })
+                }
+            }
+            (GptHeaderStatus::Valid(header), GptHeaderStatus::Damaged(_)) => Ok(GptRecovery {
+                header: header.clone(),
+                source: GptHeaderSource::Primary,
+                consistency: GptConsistency::BackupDamaged,
+                primary,
+                backup,
+            }),
+            (GptHeaderStatus::Damaged(_), GptHeaderStatus::Valid(header)) => Ok(GptRecovery {
+                header: header.clone(),
+                source: GptHeaderSource::Backup,
+                consistency: GptConsistency::PrimaryDamaged,
+                primary,
+                backup,
+            }),
+            (GptHeaderStatus::Damaged(primary_reason), GptHeaderStatus::Damaged(backup_reason)) => {
+                Err(Error::malformed(
+                    "recovering GPT headers",
+                    format!(
+                        "both GPT headers are damaged; primary: {primary_reason}; backup: {backup_reason}"
+                    ),
+                ))
+            }
+        }
+    }
     /// Parses the GPT header at `lba` of `device`.
     ///
     /// `lba` is usually 1 for the primary header or the last LBA for the
@@ -336,6 +468,20 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
+fn headers_consistent(primary: &GptHeader, backup: &GptHeader, last_lba: u64) -> bool {
+    primary.revision == backup.revision
+        && primary.disk_guid == backup.disk_guid
+        && primary.first_usable_lba == backup.first_usable_lba
+        && primary.last_usable_lba == backup.last_usable_lba
+        && primary.entry_count == backup.entry_count
+        && primary.entry_size == backup.entry_size
+        && primary.entry_array_crc32 == backup.entry_array_crc32
+        && primary.current_lba == 1
+        && primary.alternate_lba == last_lba
+        && backup.current_lba == last_lba
+        && backup.alternate_lba == 1
+}
+
 fn validate_entry_array_geometry(header: &GptHeader, limits: &Limits) -> Result<()> {
     let entry_size = u64::from(header.entry_size);
     if entry_size > limits.max_allocation_bytes {
@@ -533,7 +679,7 @@ fn decode_name(bytes: &[u8]) -> Option<String> {
 mod tests {
     use std::io;
 
-    use super::{GptHeader, crc32_ieee};
+    use super::{GptConsistency, GptHeader, GptHeaderSource, GptHeaderStatus, crc32_ieee};
     use crate::block::BlockDevice;
     use crate::containers::RawImage;
     use crate::error::Error;
@@ -899,10 +1045,97 @@ mod tests {
         assert!(matches!(error, Error::MalformedImage { .. }));
     }
 
+    fn make_backup_header(mut data: Vec<u8>, block_size: usize) -> Vec<u8> {
+        let last = data.len() / block_size - 1;
+        let primary_offset = block_size;
+        let header_offset = last * block_size;
+        let header_bytes = data[primary_offset..primary_offset + 92].to_vec();
+        data[header_offset..header_offset + 92].copy_from_slice(&header_bytes);
+
+        let header = &mut data[header_offset..header_offset + 92];
+        write_u64(header, 24, last as u64);
+        write_u64(header, 32, 1);
+        write_u32(header, 16, 0);
+        let crc = crc32_ieee(header);
+        write_u32(header, 16, crc);
+        data
+    }
+
+    #[test]
+    fn recovers_consistent_primary_header() {
+        let mut data = header_device(1, 512);
+        data = make_backup_header(data, 512);
+        let device = RawImage::new(data);
+        let recovery = GptHeader::recover(&device, &Limits::default()).unwrap();
+        assert_eq!(recovery.source, GptHeaderSource::Primary);
+        assert_eq!(recovery.consistency, GptConsistency::Consistent);
+    }
+
+    #[test]
+    fn falls_back_to_backup_when_primary_is_damaged() {
+        let mut data = header_device(1, 512);
+        data = make_backup_header(data, 512);
+        data[512..520].copy_from_slice(b"NOT GPT!");
+        let device = RawImage::new(data);
+        let recovery = GptHeader::recover(&device, &Limits::default()).unwrap();
+        assert_eq!(recovery.source, GptHeaderSource::Backup);
+        assert_eq!(recovery.consistency, GptConsistency::PrimaryDamaged);
+        assert!(matches!(recovery.primary, GptHeaderStatus::Damaged(_)));
+        assert!(matches!(recovery.backup, GptHeaderStatus::Valid(_)));
+    }
+
+    #[test]
+    fn reports_backup_damaged_when_primary_is_used() {
+        let mut data = header_device(1, 512);
+        data = make_backup_header(data, 512);
+        data[1536..1544].copy_from_slice(b"NOT GPT!");
+        let device = RawImage::new(data);
+        let recovery = GptHeader::recover(&device, &Limits::default()).unwrap();
+        assert_eq!(recovery.source, GptHeaderSource::Primary);
+        assert_eq!(recovery.consistency, GptConsistency::BackupDamaged);
+    }
+
+    #[test]
+    fn reports_conflicting_valid_headers() {
+        let mut data = header_device(1, 512);
+        data = make_backup_header(data, 512);
+        let header_offset = 1536;
+        write_u64(&mut data[header_offset..header_offset + 92], 48, 99);
+        write_u32(&mut data[header_offset..header_offset + 92], 16, 0);
+        let crc = crc32_ieee(&data[header_offset..header_offset + 92]);
+        write_u32(&mut data[header_offset..header_offset + 92], 16, crc);
+
+        let device = RawImage::new(data);
+        let recovery = GptHeader::recover(&device, &Limits::default()).unwrap();
+        assert_eq!(recovery.source, GptHeaderSource::Primary);
+        assert_eq!(recovery.consistency, GptConsistency::Conflicting);
+    }
+
+    #[test]
+    fn rejects_when_both_headers_are_damaged() {
+        let mut data = header_device(1, 512);
+        data = make_backup_header(data, 512);
+        data[512..520].copy_from_slice(b"NOT GPT!");
+        data[1536..1544].copy_from_slice(b"BAD GPT!");
+        let device = RawImage::new(data);
+        let error = GptHeader::recover(&device, &Limits::default()).unwrap_err();
+        match error {
+            Error::MalformedImage { reason, .. } => {
+                assert!(reason.contains("both GPT headers are damaged"));
+                assert!(reason.contains("primary:"));
+                assert!(reason.contains("backup:"));
+            }
+            other => panic!("expected malformed image, got {other:?}"),
+        }
+    }
+
     #[test]
     fn rejects_entry_array_crc_mismatch() {
         let mut data = header_device(1, 512);
         write_u32(&mut data[512..604], 88, 0xDEAD_BEEF);
+        write_u32(&mut data[512..604], 16, 0);
+        let header_crc = crc32_ieee(&data[512..604]);
+        write_u32(&mut data[512..604], 16, header_crc);
         write_u32(&mut data[512..604], 16, 0);
         let header_crc = crc32_ieee(&data[512..604]);
         write_u32(&mut data[512..604], 16, header_crc);
