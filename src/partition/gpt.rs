@@ -221,6 +221,21 @@ impl GptHeader {
         Ok(header)
     }
 
+    /// Converts the usable partition range to a byte range.
+    #[must_use]
+    pub fn usable_byte_range(&self, sector_size: u32) -> Option<std::ops::Range<u64>> {
+        if sector_size == 0 {
+            return None;
+        }
+        let sector_size = u64::from(sector_size);
+        let start = self.first_usable_lba.checked_mul(sector_size)?;
+        let end = self
+            .last_usable_lba
+            .checked_add(1)?
+            .checked_mul(sector_size)?;
+        Some(start..end)
+    }
+
     /// Returns the size of the partition entry array in bytes.
     #[must_use]
     pub fn entry_array_bytes(&self) -> Option<u64> {
@@ -750,6 +765,30 @@ mod tests {
         assert_eq!(header.entry_size, 128);
         assert_ne!(header.entry_array_crc32, 0);
         assert_eq!(header.entry_array_bytes(), Some(512));
+    }
+
+    #[test]
+    fn logical_sector_size_does_not_affect_partition_extents() {
+        for block_size in [512_u32, 4096] {
+            let data = header_device(1, block_size as usize);
+            let data_len = data.len();
+            let device = RawImage::with_block_size(data.as_slice(), block_size).unwrap();
+
+            let header = GptHeader::parse(&device, 1, &Limits::default()).unwrap();
+            assert_eq!(header.entry_array_lba, 2);
+            assert_eq!(
+                header.entry_array_lba * u64::from(block_size),
+                2 * u64::from(block_size)
+            );
+            assert_eq!(
+                device.block_count(),
+                u64::try_from(data_len).unwrap() / u64::from(block_size)
+            );
+            assert_eq!(
+                header.usable_byte_range(block_size).unwrap(),
+                34 * u64::from(block_size)..101 * u64::from(block_size)
+            );
+        }
     }
 
     #[test]
