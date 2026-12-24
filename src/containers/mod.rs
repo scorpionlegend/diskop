@@ -6,6 +6,7 @@
 //! Implemented formats:
 //!
 //! - [`raw`]: unstructured `RAW`/`IMG` images via [`RawImage`].
+//! - [`vhd`]: fixed Virtual Hard Disk images via [`VhdImage`].
 //!
 //! Planned formats:
 //!
@@ -13,10 +14,11 @@
 //! - `udf`: Universal Disk Format;
 //! - `wim`: Windows Imaging Format;
 //! - `esd`: solid-compressed WIM variant;
-//! - `vhd`: Virtual Hard Disk;
 //! - `vhdx`: Virtual Hard Disk v2;
 //! - `qcow2`: QEMU copy-on-write v2.
 
 pub mod raw;
+pub mod vhd;
 
 pub use raw::RawImage;
+pub use vhd::{VhdFooter, VhdImage};
